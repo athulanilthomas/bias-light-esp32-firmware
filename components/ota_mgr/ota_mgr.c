@@ -4,6 +4,10 @@
 #include "esp_flash_partitions.h"
 #include "esp_partition.h"
 #include "esp_log.h"
+#include "esp_system.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "ota_mgr";
 
@@ -137,4 +141,13 @@ esp_err_t ota_mgr_abort(void)
     reset_context();
 
     return err;
+}
+
+void ota_mgr_reboot(void *pvParameters)
+{
+    (void)pvParameters;
+    const TickType_t xDelay = pdMS_TO_TICKS(2000);
+
+    vTaskDelay(xDelay);
+    esp_restart();
 }

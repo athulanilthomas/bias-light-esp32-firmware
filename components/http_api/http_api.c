@@ -3,15 +3,21 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cJSON.h"
 #include "effects.h"
+#include "ota_mgr.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 
 static const char *TAG = "http_api";
 
 #define MAX_BODY_LEN 256
+#define OTA_MAX_RECV_TIMEOUTS 3
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
 
 extern const char index_html_gz_start[] asm("_binary_index_html_gz_start");
 extern const char index_html_gz_end[] asm("_binary_index_html_gz_end");
@@ -113,7 +119,7 @@ static esp_err_t index_get(httpd_req_t *req)
     const size_t len = index_html_gz_end - index_html_gz_start;
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
-    return httpd_resp_send(req, (const char*)index_html_gz_start, len);
+    return httpd_resp_send(req, (const char *)index_html_gz_start, len);
 }
 
 static esp_err_t favicon_get(httpd_req_t *req)
@@ -122,10 +128,7 @@ static esp_err_t favicon_get(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
-static esp_err_t state_get(httpd_req_t *req)
-{
-    return send_state(req);
-}
+static esp_err_t state_get(httpd_req_t *req) { return send_state(req); }
 
 static esp_err_t state_post(httpd_req_t *req)
 {
@@ -165,12 +168,88 @@ static esp_err_t state_post(httpd_req_t *req)
     return send_state(req);
 }
 
+static esp_err_t send_ota_error(httpd_req_t *req, const char *status, const char *msg)
+{
+    httpd_resp_set_hdr(req, "Connection", "close");
+    send_error(req, status, msg);
+    return ESP_FAIL;
+}
+
+static esp_err_t ota_update_post(httpd_req_t *req)
+{
+    char buf[256];
+
+    int ret;
+    size_t remaining = req->content_len;
+    unsigned recv_timeouts = 0;
+
+    if (remaining == 0) {
+        return send_ota_error(req, "400 Bad Request", "Firmware body is empty");
+    }
+
+    esp_err_t err = ota_mgr_begin(remaining);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to begin OTA upload: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_INVALID_ARG) {
+            return send_ota_error(req, "400 Bad Request", "Invalid firmware size");
+        }
+        if (err == ESP_ERR_INVALID_SIZE) {
+            return send_ota_error(req, "413 Payload Too Large",
+                                  "Firmware exceeds OTA partition size");
+        }
+        if (err == ESP_ERR_INVALID_STATE) {
+            return send_ota_error(req, "409 Conflict", "Update active or reboot pending");
+        }
+        return send_ota_error(req, "500 Internal Server Error", "Could not start firmware update");
+    }
+
+    while (remaining > 0) {
+        if ((ret = httpd_req_recv(req, buf, MIN(remaining, sizeof(buf)))) <= 0) {
+            if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (++recv_timeouts < OTA_MAX_RECV_TIMEOUTS) {
+                    continue;
+                }
+                ota_mgr_abort();
+                return send_ota_error(req, "408 Request Timeout", "Firmware upload timed out");
+            }
+            ota_mgr_abort();
+            return send_ota_error(req, "400 Bad Request", "Firmware upload was interrupted");
+        }
+        recv_timeouts = 0;
+
+        err = ota_mgr_write(buf, (size_t)ret);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to write OTA data: %s", esp_err_to_name(err));
+            ota_mgr_abort();
+            return send_ota_error(req, "500 Internal Server Error", "Firmware write failed");
+        }
+
+        remaining -= ret;
+    }
+
+    if (ota_mgr_finish() != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "Firmware finalization failed");
+    }
+
+    esp_err_t response_err = send_json(req, "200 OK", "{\"status\":\"rebooting\"}");
+
+    BaseType_t result = xTaskCreate(ota_mgr_reboot, "ota_reboot", 2048, NULL, 5, NULL);
+
+    if (result != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create reboot task; manual reboot required");
+    }
+
+    return response_err;
+}
+
 esp_err_t http_api_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 6144;
     cfg.max_open_sockets = 5;
     cfg.lru_purge_enable = true;
+    cfg.keep_alive_enable = true;
 
     httpd_handle_t server = NULL;
     esp_err_t err = httpd_start(&server, &cfg);
@@ -184,6 +263,7 @@ esp_err_t http_api_start(void)
         {.uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_get},
         {.uri = "/api/state", .method = HTTP_GET, .handler = state_get},
         {.uri = "/api/state", .method = HTTP_POST, .handler = state_post},
+        {.uri = "/api/ota/update", .method = HTTP_POST, .handler = ota_update_post},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &uris[i]));

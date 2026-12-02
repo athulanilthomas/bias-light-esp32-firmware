@@ -45,6 +45,13 @@ esp_err_t ota_mgr_finish(void);
  */
 esp_err_t ota_mgr_abort(void);
 
+/**
+ * FreeRTOS task entry point: wait approximately two seconds, then reboot.
+ *
+ * @param pvParameters Unused task argument.
+ */
+void ota_mgr_reboot(void *pvParameters);
+
 #ifdef __cplusplus
 }
 #endif
